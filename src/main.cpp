@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "engine_direct.hpp"
 #include "jpeg_io.hpp"
 #include "pipeline.hpp"
 #include "scan_script.hpp"
@@ -165,7 +166,8 @@ int run(int argc, const char* const* argv) {
         }
         scans = *parsed;
     } else {
-        ScriptResult found = detail::find_best_script(source.source(), options, log_path ? &log : nullptr);
+        ScriptResult found = detail::find_best_script(source.source(), options, log_path ? &log : nullptr,
+                                                       detail::kMaxScans, detail::kMostSpare);
         if (found.status != Status::Optimized) {
             std::fprintf(stderr, "%s: %s\n", files[0], found.error.c_str());
             return 1;

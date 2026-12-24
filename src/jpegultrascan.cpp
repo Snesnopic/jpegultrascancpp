@@ -65,13 +65,14 @@ std::optional<SearchResult> search_within(SizeSource& source, int num_components
     return fits ? fits : found;
 }
 
-ScriptResult find_best_script(const Source& source, const Options& options, VerboseLog* log, std::size_t max_scans) {
+ScriptResult find_best_script(const Source& source, const Options& options, VerboseLog* log, std::size_t max_scans,
+                              std::size_t spare) {
     ScriptResult result;
     try {
         const Loop loop = loop_for(options);
         SearchOptions search_options = search_options_for(*source.info, options, log);
         search_options.check_stop = [&loop] { loop.check_stop(); };
-        DirectEngine engine(source, search_options.max_bits, loop, log);
+        DirectEngine engine(source, search_options.max_bits, loop, log, kMaxTokens, spare);
         if (!engine.ok()) {
             result.status = Status::Unsupported;
             result.error = engine.error();
@@ -97,12 +98,20 @@ ScriptResult find_best_script(const Source& source, const Options& options, Verb
 
 namespace {
 
-// past memory_limit with `extra` bytes besides what the search takes
-bool over_memory(const Source& source, const Options& options, std::size_t extra, ScriptResult& result) {
-    if (!options.memory_limit) return false;
+// past memory_limit with `extra` bytes besides what the search takes; if not, spare is what a
+// piece of work may take of the rest
+bool over_memory(const Source& source, const Options& options, std::size_t extra, ScriptResult& result,
+                 std::size_t& spare) {
+    if (!options.memory_limit) {
+        spare = kMostSpare;
+        return false;
+    }
     const unsigned pieces = options.parallel_for ? options.threads : thread_count(options.threads);
     const std::size_t engine = DirectEngine::memory_for(source, max_bits_for(*source.info, options.max_bits), pieces);
-    if (engine + extra <= options.memory_limit) return false;
+    if (engine + extra <= options.memory_limit) {
+        if (pieces) spare = std::min(kMostSpare, (options.memory_limit - engine - extra) / pieces);
+        return false;
+    }
     result.status = Status::Unsupported;
     result.error = "image too large for the memory limit";
     return true;
@@ -117,8 +126,9 @@ ScriptResult find_best_script(j_decompress_ptr source, jvirt_barray_ptr* coeffic
     try {
         detail::Source src{source, coefficients, {}};
         if (!detail::collect_planes(src, result.error)) return result;
-        if (detail::over_memory(src, options, 0, result)) return result;
-        result = detail::find_best_script(src, options, nullptr);
+        std::size_t spare = 0;
+        if (detail::over_memory(src, options, 0, result, spare)) return result;
+        result = detail::find_best_script(src, options, nullptr, detail::kMaxScans, spare);
     } catch (const std::exception& e) {
         result = {};
         result.error = e.what();
@@ -144,8 +154,9 @@ Result optimize(std::span<const std::uint8_t> jpeg, const Options& options, Mark
         // size), and the coefficients again to check it
         const std::size_t besides = 2 * detail::coefficient_bytes(*source.info()) + 2 * jpeg.size();
         ScriptResult found;
-        if (!detail::over_memory(source.source(), options, besides, found)) {
-            found = detail::find_best_script(source.source(), options, nullptr);
+        std::size_t spare = 0;
+        if (!detail::over_memory(source.source(), options, besides, found, spare)) {
+            found = detail::find_best_script(source.source(), options, nullptr, detail::kMaxScans, spare);
         }
         result.status = found.status;
         result.script = std::move(found.script);

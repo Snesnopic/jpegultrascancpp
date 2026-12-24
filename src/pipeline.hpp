@@ -39,6 +39,6 @@ std::optional<SearchResult> search_within(SizeSource& source, int num_components
 
 // Optimized with the script, Unsupported, Interrupted or Error
 ScriptResult find_best_script(const Source& source, const Options& options, VerboseLog* log,
-                              std::size_t max_scans = kMaxScans);
+                              std::size_t max_scans = kMaxScans, std::size_t spare = 0);
 
 }  // namespace jpegultrascan::detail

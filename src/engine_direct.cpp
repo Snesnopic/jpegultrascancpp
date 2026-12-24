@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstring>
 #include <numeric>
 
 #include "scan_script.hpp"
@@ -503,10 +504,258 @@ bool sequential(const Context& ctx, const jpeg_scan_info& scan, Sink& sink) {
     return ok;
 }
 
+// every scan of a group, one Ss and Al with Se falling from 63, comes from a single stream of
+// tokens: a coefficient that leaves the band takes its own tokens away, and only the EOB runs
+// are worked out again. a token is a symbol (kNoCode for bits alone) in bits 0 to 8, how many
+// extra bits in 9 to 13, kStart on the first one of a coefficient, and the bits from 16 up
+constexpr std::uint32_t kNoCode = 256;
+constexpr std::uint32_t kNothing = kNoCode;
+constexpr std::uint32_t kStart = std::uint32_t{1} << 14;
+// the most extra bits in a token of a refinement, runs aside: two tokens then fit in 56 bits
+constexpr int kChunk = 12;
+
+constexpr std::uint32_t make_token(std::uint32_t symbol, std::uint32_t v, int n) {
+    return symbol | static_cast<std::uint32_t>(n) << 9 | (v & ((std::uint32_t{1} << n) - 1)) << 16;
+}
+
+// the busy blocks and the stream in one buffer. a block's tokens, the slot of the EOB run that
+// starts after them, and the correction bits that go out with that run follow each other
+struct BandStream {
+    std::span<std::uint32_t> blocks, slots, tails;  // tails: how many correction bits
+    std::uint32_t* stream;                          // stream[0] is the slot of a run at the start
+    std::size_t length = 1;
+    std::size_t live = 1;  // tokens that aren't kNothing, and the slots
+    Counts counts{};
+
+    BandStream(std::span<std::uint32_t> buffer, std::size_t n)
+        : blocks(buffer.subspan(0, n)), slots(buffer.subspan(n, n)), tails(buffer.subspan(2 * n, n)),
+          stream(buffer.data() + 3 * n) {}
+    // the most it takes: per block three words, a slot and up to three 0xF0, and no more than a
+    // token per nonzero coefficient, since a token of correction bits alone has some of them
+    static std::size_t words_for(std::size_t blocks, std::size_t coefficients) { return 7 * blocks + coefficients + 1; }
+    void add(std::uint32_t t) { stream[length++] = t; }
+    void add_symbol(std::uint32_t symbol, std::uint32_t v, int n, std::uint32_t start) {
+        ++counts[symbol];
+        add(make_token(symbol, v, n) | start);
+    }
+    // n correction bits, the oldest on top
+    void add_bits(std::uint64_t v, int n) {
+        while (n > 0) {
+            const int m = std::min(n, kChunk);
+            n -= m;
+            add(make_token(kNoCode, static_cast<std::uint32_t>(v >> n), m));
+        }
+    }
+    // takes away the last coefficient before a slot of a first pass. returns the new slot
+    std::size_t drop_last(std::size_t slot) {
+        stream[slot] = kNothing;
+        std::uint32_t t = 0;
+        do {
+            t = stream[--slot];
+            --counts[t & 0x1FF];
+            stream[slot] = kNothing;
+            --live;
+        } while (!(t & kStart));
+        return slot;
+    }
+    // takes away the last newly nonzero coefficient of a refinement: the correction bits that
+    // went with it now wait for the EOB run. returns the new slot
+    std::size_t drop_fresh(std::size_t slot, unsigned& tail) {
+        std::size_t start = slot;
+        while (!(stream[--start] & kStart)) {}
+        std::uint64_t held = 0;
+        unsigned bits = 0;
+        for (std::size_t i = start; i < slot; ++i) {
+            const std::uint32_t t = stream[i];
+            const std::uint32_t symbol = t & 0x1FF;
+            --counts[symbol];
+            // without the sign, which comes first
+            const unsigned n = ((t >> 9) & 31) - (symbol != kNoCode && (symbol & 15) ? 1 : 0);
+            held = held << n | ((t >> 16) & ((1U << n) - 1));
+            bits += n;
+        }
+        const std::size_t end = length;
+        length = start + 1;
+        add_bits(held, static_cast<int>(bits));
+        live -= slot + 1 - length;
+        while (length <= slot) add(kNothing);
+        length = end;
+        tail = bits;
+        return start;
+    }
+    // closes the gaps once they are worth it; n blocks are left
+    void compact(std::size_t n) {
+        if (length - live <= live / 8) return;
+        std::size_t from = 1, to = 1;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t slot = slots[i];
+            for (; from < slot; ++from) {
+                const std::uint32_t t = stream[from];
+                stream[to] = t;
+                to += t != kNothing;
+            }
+            slots[i] = static_cast<std::uint32_t>(to);
+            const std::size_t end = slot + 1 + (tails[i] + kChunk - 1) / kChunk;
+            for (; from < end; ++from) stream[to++] = stream[from];
+        }
+        length = live = to;
+    }
+};
+
+// the EOB runs of a scan, each in the slot after the block before it
+struct EobRuns {
+    std::uint32_t* stream;
+    std::vector<ExtraRun>& extra;
+    std::array<std::uint32_t, 16> counts{};
+    static constexpr std::size_t kTaken = SIZE_MAX;
+    std::size_t slot = 0;
+    std::size_t end = 1;  // past the tokens of the blocks so far
+    unsigned run = 0;
+    unsigned held = 0;  // correction bits that go out with the run
+
+    void flush() {
+        if (!run) {
+            if (slot != kTaken) stream[slot] = kNothing;
+            return;
+        }
+        const int nbits = std::bit_width(run) - 1;
+        ++counts[static_cast<std::size_t>(nbits)];
+        const std::uint32_t t = make_token(static_cast<std::uint32_t>(nbits) << 4, run, nbits);
+        if (slot != kTaken) stream[slot] = t;
+        else extra.push_back({end, t});
+        slot = kTaken;
+        run = 0;
+        held = 0;
+    }
+    void skip(std::size_t n) {
+        while (run + n >= kMaxEobrun) {
+            n -= kMaxEobrun - run;
+            run = kMaxEobrun;
+            flush();
+        }
+        run += static_cast<unsigned>(n);
+    }
+};
+
+// how many of the bytes are 0xFF
+std::uint64_t ff_bytes(const std::uint8_t* p, std::size_t n) {
+    constexpr std::uint64_t kLow = 0x7F7F7F7F7F7F7F7FU;
+    constexpr std::uint64_t kPairs = 0x00FF00FF00FF00FFU;
+    std::uint64_t total = 0;
+    while (n >= 8) {
+        const std::size_t words = std::min<std::size_t>(n / 8, 255);
+        std::uint64_t sums = 0;
+        for (std::size_t i = 0; i < words; ++i) {
+            std::uint64_t t = 0;
+            std::memcpy(&t, p + 8 * i, 8);
+            t = ~t;
+            sums += ~(((t & kLow) + kLow) | t | kLow) >> 7;
+        }
+        sums = (sums & kPairs) + ((sums >> 8) & kPairs);
+        total += (sums * 0x0001000100010001U) >> 48;
+        p += 8 * words;
+        n -= 8 * words;
+    }
+    for (; n; --n) total += *p++ == 0xFF;
+    return total;
+}
+
+// ByteCounter over a whole stream, without a branch per token. the bytes are written backwards,
+// as their order doesn't change how many are 0xFF
+class StreamCounter {
+public:
+    explicit StreamCounter(const HuffCode& code) {
+        for (std::size_t i = 0; i < 256; ++i) {
+            code_[i] = code.code[i];
+            size_[i] = code.size[i];
+        }
+    }
+    template <int kPerStore>
+    void put(const std::uint32_t* t, std::size_t n) {
+        constexpr std::size_t kStores = 512;
+        std::array<std::uint8_t, 8 * kStores> buffer;
+        while (n >= kPerStore) {
+            const std::size_t stores = std::min(n / kPerStore, kStores);
+            std::uint8_t* p = buffer.data() + buffer.size();
+            std::uint64_t held = held_;
+            unsigned bits = bits_;
+            for (std::size_t i = 0; i < stores; ++i, t += kPerStore) {
+                add(t[0], held, bits);
+                if constexpr (kPerStore > 1) add(t[1], held, bits);
+                if constexpr (kPerStore > 2) add(t[2], held, bits);
+                if constexpr (std::endian::native == std::endian::little) {
+                    std::memcpy(p - 8, &held, 8);
+                } else {
+                    for (int k = 0; k < 8; ++k) p[k - 8] = static_cast<std::uint8_t>(held >> (8 * k));
+                }
+                p -= bits >> 3;
+                held <<= bits & ~7U;
+                bits &= 7;
+            }
+            held_ = held;
+            bits_ = bits;
+            const auto written = static_cast<std::size_t>(buffer.data() + buffer.size() - p);
+            bytes_ += written + ff_bytes(p, written);
+            n -= stores * kPerStore;
+        }
+        if constexpr (kPerStore > 1) put<1>(t, n);
+    }
+    std::uint64_t finish() {
+        const std::uint32_t ones = make_token(kNoCode, 0x7F, 7);
+        put<1>(&ones, 1);
+        return bytes_;
+    }
+
+private:
+    // no more than 63 bits held, from the top down
+    void add(std::uint32_t t, std::uint64_t& held, unsigned& bits) const {
+        const unsigned n = (t >> 9) & 31;
+        const std::size_t s = t & 0x1FF;
+        bits += size_[s] + n;
+        held |= (std::uint64_t{code_[s]} << n | t >> 16) << ((64 - bits) & 63);
+    }
+    std::array<std::uint32_t, 257> code_{};
+    std::array<std::uint32_t, 257> size_{};
+    std::uint64_t held_ = 0;
+    unsigned bits_ = 0;
+    std::uint64_t bytes_ = 0;
+};
+
+// the bytes of the scan the stream holds, or 0 when there's no code for it
+std::uint64_t stream_size(const BandStream& s, const EobRuns& eob, bool refinement) {
+    Counts counts = s.counts;
+    for (std::size_t i = 0; i < eob.counts.size(); ++i) counts[i << 4] += eob.counts[i];
+    HuffCode code;
+    if (!optimal_code(counts, code)) return 0;
+    int longest = 0;
+    for (int i = 0; i < 256; ++i) {
+        const int size = code.size[static_cast<std::size_t>(i)];
+        if (!size) continue;
+        const bool eob_run = !(i & 15) && i != 0xF0;
+        longest = std::max(longest, size + (eob_run ? i >> 4 : refinement ? kChunk : i & 15));
+    }
+    StreamCounter out(code);
+    const auto put = [&](std::size_t from, std::size_t to) {
+        if (longest <= 18) out.put<3>(s.stream + from, to - from);
+        else if (longest <= 28) out.put<2>(s.stream + from, to - from);
+        else out.put<1>(s.stream + from, to - from);
+    };
+    std::size_t from = 0;
+    for (const ExtraRun& e : eob.extra) {
+        put(from, e.at);
+        out.put<1>(&e.token, 1);
+        from = e.at;
+    }
+    put(from, s.length);
+    return dht_bytes(code.symbols) + sos_bytes(1) + out.finish();
+}
+
 }  // namespace
 
-DirectEngine::DirectEngine(const Source& source, int max_bits, Loop loop, VerboseLog* log, std::size_t max_tokens)
+DirectEngine::DirectEngine(const Source& source, int max_bits, Loop loop, VerboseLog* log, std::size_t max_tokens,
+                           std::size_t spare)
     : source_(source), max_bits_(max_bits), loop_(std::move(loop)), log_(log), max_tokens_(max_tokens),
+      max_words_(max_tokens + spare / sizeof(std::uint32_t)),
       max_coef_bits_(source.info->data_precision + 2) {
     huffman_tables(source, dc_tables_, ac_tables_, error_);
 }
@@ -685,17 +934,196 @@ bool DirectEngine::measure(std::vector<Job>& jobs) {
     return true;
 }
 
+// the first passes 0,al of the bands that start at ss, for each Se from 63 down
+bool DirectEngine::first_passes(int ss, int al, AcSizes& out, Scratch& scratch) const {
+    const std::vector<std::uint32_t>& busy = scratch.busy;
+    const std::uint64_t* masks = plane_.of(al);
+    BandStream s(scratch.tokens, busy.size());
+    std::size_t left = busy.size();
+    for (std::size_t i = 0; i < left; ++i) {
+        const std::uint32_t b = busy[i];
+        const JCOEF* block = plane_.blocks[b];
+        int k = ss;
+        for (std::uint64_t z = masks[b] & band_mask(ss, kMaxCoef); z; z &= z - 1) {
+            const int pos = std::countr_zero(z);
+            std::uint32_t start = kStart;
+            int run = pos - k;
+            for (; run > 15; run -= 16, start = 0) s.add_symbol(0xF0, 0, 0, start);
+            const int v = block[kNatural[pos]];
+            const unsigned a = magnitude(v) >> al;
+            const int nbits = std::bit_width(a);
+            if (nbits > max_coef_bits_) return false;
+            s.add_symbol(static_cast<std::uint32_t>((run << 4) + nbits), value_bits(v, a), nbits, start);
+            k = pos + 1;
+        }
+        s.blocks[i] = b;
+        s.slots[i] = static_cast<std::uint32_t>(s.length);
+        s.tails[i] = 0;
+        s.add(kNothing);
+    }
+    s.live = s.length;
+    for (int se = kMaxCoef; se >= ss; --se) {
+        loop_.check_stop();
+        s.compact(left);
+        const std::uint64_t band = band_mask(ss, se);
+        const std::uint64_t last = std::uint64_t{1} << se;
+        const std::uint64_t gone = se < kMaxCoef ? last << 1 : 0;
+        scratch.extra.clear();
+        EobRuns eob{s.stream, scratch.extra};
+        std::size_t next = 0, kept = 0;
+        for (std::size_t i = 0; i < left; ++i) {
+            const std::uint32_t b = s.blocks[i];
+            const std::uint64_t mask = masks[b];
+            std::size_t slot = s.slots[i];
+            if (mask & gone) {
+                slot = s.drop_last(slot);
+                if (!(mask & band)) {
+                    --s.live;
+                    continue;
+                }
+            }
+            eob.skip(b - next);
+            eob.flush();
+            eob.slot = slot;
+            eob.end = slot + 1;
+            next = std::size_t{b} + 1;
+            if (!(mask & last)) eob.skip(1);
+            s.blocks[kept] = b;
+            s.slots[kept++] = static_cast<std::uint32_t>(slot);
+        }
+        left = kept;
+        eob.skip(plane_.blocks.size() - next);
+        eob.flush();
+        if (!(out.at(ss, se, 0, al) = stream_size(s, eob, false))) return false;
+    }
+    return true;
+}
+
+// the refinements al+1,al of the same bands
+bool DirectEngine::refinements(int ss, int al, AcSizes& out, Scratch& scratch) const {
+    const std::vector<std::uint32_t>& busy = scratch.busy;
+    const std::uint64_t* masks = plane_.of(al);
+    const std::uint64_t* coded = plane_.of(al + 1);
+    BandStream s(scratch.tokens, busy.size());
+    std::size_t left = busy.size();
+    for (std::size_t i = 0; i < left; ++i) {
+        const std::uint32_t b = busy[i];
+        const JCOEF* block = plane_.blocks[b];
+        const std::uint64_t now = masks[b] & band_mask(ss, kMaxCoef);
+        const std::uint64_t fresh = now & ~coded[b];
+        const int eob = fresh ? 63 - std::countl_zero(fresh) : -1;
+        std::uint64_t held = 0;  // correction bits since the last symbol
+        int bits = 0;
+        int run = 0;
+        int k = ss;
+        std::uint32_t start = kStart;
+        const auto symbol = [&](std::uint32_t code, std::uint32_t sign, int n) {
+            const int m = std::min(bits, kChunk - n);
+            bits -= m;
+            s.add_symbol(code, sign << m | (static_cast<std::uint32_t>(held >> bits) & ((1U << m) - 1)), n + m, start);
+            s.add_bits(held, bits);
+            held = 0;
+            bits = 0;
+            start = 0;
+        };
+        for (std::uint64_t z = now; z; z &= z - 1) {
+            const int pos = std::countr_zero(z);
+            run += pos - k;
+            k = pos + 1;
+            for (; run > 15 && pos <= eob; run -= 16) symbol(0xF0, 0, 0);
+            const int v = block[kNatural[pos]];
+            const unsigned a = magnitude(v) >> al;
+            if (a > 1) {
+                held = held << 1 | (a & 1);
+                ++bits;
+                continue;
+            }
+            symbol(static_cast<std::uint32_t>((run << 4) + 1), v < 0 ? 0 : 1, 1);
+            run = 0;
+            start = kStart;
+        }
+        s.blocks[i] = b;
+        s.slots[i] = static_cast<std::uint32_t>(s.length);
+        s.tails[i] = static_cast<std::uint32_t>(bits);
+        s.add(kNothing);
+        s.add_bits(held, bits);
+    }
+    s.live = s.length;
+    for (int se = kMaxCoef; se >= ss; --se) {
+        loop_.check_stop();
+        s.compact(left);
+        const std::uint64_t band = band_mask(ss, se);
+        const std::uint64_t last = std::uint64_t{1} << se;
+        const std::uint64_t gone = se < kMaxCoef ? last << 1 : 0;
+        scratch.extra.clear();
+        EobRuns eob{s.stream, scratch.extra};
+        std::size_t next = 0, kept = 0;
+        for (std::size_t i = 0; i < left; ++i) {
+            const std::uint32_t b = s.blocks[i];
+            const std::uint64_t mask = masks[b];
+            const std::uint64_t fresh = mask & ~coded[b];
+            std::size_t slot = s.slots[i];
+            unsigned tail = s.tails[i];
+            if (mask & gone) {
+                if (fresh & gone) {
+                    slot = s.drop_fresh(slot, tail);
+                } else {
+                    --tail;
+                    std::uint32_t& t = s.stream[slot + 1 + tail / kChunk];
+                    t = make_token(kNoCode, t >> 17, static_cast<int>(tail % kChunk));
+                    if (t == kNothing) --s.live;
+                }
+                if (!(mask & band)) {
+                    s.stream[slot] = kNothing;
+                    --s.live;
+                    continue;
+                }
+            }
+            eob.skip(b - next);
+            next = std::size_t{b} + 1;
+            s.stream[slot] = kNothing;
+            if (fresh & band) {
+                eob.flush();
+                eob.slot = slot;
+            } else if (eob.slot == EobRuns::kTaken) {
+                eob.slot = slot;
+            }
+            eob.end = slot + 1 + (tail + kChunk - 1) / kChunk;
+            if (!(fresh & last)) {
+                eob.held += tail;
+                if (++eob.run == kMaxEobrun || eob.held > kMaxCorrBits - DCTSIZE2 + 1) eob.flush();
+            }
+            s.blocks[kept] = b;
+            s.slots[kept] = static_cast<std::uint32_t>(slot);
+            s.tails[kept++] = tail;
+        }
+        left = kept;
+        eob.skip(plane_.blocks.size() - next);
+        eob.flush();
+        if (!(out.at(ss, se, al + 1, al) = stream_size(s, eob, true))) return false;
+    }
+    return true;
+}
+
 // every AC scan of the component that starts at ss and codes bit al: the first pass and,
-// below max_bits, the refinement Ah = al + 1, for each Se from 63 down. the blocks with
-// something in the band are listed once, and the list shrinks with the band
+// below max_bits, the refinement Ah = al + 1, for each Se from 63 down
 bool DirectEngine::measure_group(int ss, int al, AcSizes& out, Scratch& scratch) const {
     std::vector<std::uint32_t>& busy = scratch.busy;
     const std::uint64_t* masks = plane_.of(al);
     const std::uint64_t from = band_mask(ss, kMaxCoef);
     busy.clear();
+    std::size_t coefficients = 0;
     for (std::size_t b = 0; b < plane_.blocks.size(); ++b) {
-        if (masks[b] & from) busy.push_back(static_cast<std::uint32_t>(b));
+        const std::uint64_t mask = masks[b] & from;
+        if (!mask) continue;
+        busy.push_back(static_cast<std::uint32_t>(b));
+        coefficients += static_cast<std::size_t>(std::popcount(mask));
     }
+    if (const std::size_t words = BandStream::words_for(busy.size(), coefficients); words <= max_words_) {
+        if (scratch.tokens.size() < words) scratch.tokens.resize(words);
+        return first_passes(ss, al, out, scratch) && (al == max_bits_ || refinements(ss, al, out, scratch));
+    }
+    // too big a stream: each scan on its own, over the blocks with something in its band
     jpeg_scan_info scan{};
     scan.comps_in_scan = 1;
     scan.component_index[0] = plane_.component;
@@ -708,10 +1136,9 @@ bool DirectEngine::measure_group(int ss, int al, AcSizes& out, Scratch& scratch)
         scan.Se = se;
         scan.Ah = 0;
         if (!size_ac(scan, busy, scratch.tokens, out.at(ss, se, 0, al))) return false;
-        if (al < max_bits_) {
-            scan.Ah = al + 1;
-            if (!size_ac(scan, busy, scratch.tokens, out.at(ss, se, al + 1, al))) return false;
-        }
+        if (al == max_bits_) continue;
+        scan.Ah = al + 1;
+        if (!size_ac(scan, busy, scratch.tokens, out.at(ss, se, al + 1, al))) return false;
     }
     return true;
 }
