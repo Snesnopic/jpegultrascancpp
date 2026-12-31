@@ -41,12 +41,12 @@ jobs:
             install_deps: sudo apt-get update && sudo apt-get install -y g++-multilib
             binary_path: build/jpegultrascancpp
 
-          - asset_name: macos-x64
+          - asset_name: darwin-x64
             runs_on: macos-15-intel
-            cmake_args: -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+            cmake_args: -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15
             binary_path: build/jpegultrascancpp
 
-          - asset_name: macos-arm64
+          - asset_name: darwin-arm64
             runs_on: macos-15
             cmake_args: -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
             binary_path: build/jpegultrascancpp
@@ -85,7 +85,9 @@ jobs:
 
       - name: Check that the binary runs
         shell: bash
-        run: ./${{ matrix.binary_path }} --help
+        run: |
+          ./${{ matrix.binary_path }} --help
+          ./${{ matrix.binary_path }} --version
 
       - name: Check that running without arguments succeeds
         shell: bash
@@ -233,30 +235,32 @@ jobs:
       # (linked in statically) for its own license and the IJG acknowledgement
       - name: Package
         run: |
-          mkdir -p stage release
+          mkdir -p release
           for dir in artifacts/binary-*; do
-            name=jpegultrascancpp-${dir#artifacts/binary-}-$GITHUB_REF_NAME
-            mkdir -p "stage/$name/licenses"
-            cp LICENSE NOTICE "stage/$name/"
-            cp -R licenses/libjpeg-turbo "stage/$name/licenses/"
+            platform=${dir#artifacts/binary-}
+            mkdir -p "stage/$platform/licenses"
+            cp LICENSE NOTICE "stage/$platform/"
+            cp -R licenses/libjpeg-turbo "stage/$platform/licenses/"
             if [ -f "$dir/jpegultrascancpp.exe" ]; then
-              cp "$dir/jpegultrascancpp.exe" "stage/$name/"
-              (cd stage && zip -qr "../release/$name.zip" "$name")
+              mkdir "stage/$platform/Release"
+              cp "$dir/jpegultrascancpp.exe" "stage/$platform/Release/"
             else
-              cp "$dir/jpegultrascancpp" "stage/$name/"
-              chmod +x "stage/$name/jpegultrascancpp"
-              tar -czf "release/$name.tar.gz" -C stage "$name"
+              cp "$dir/jpegultrascancpp" "stage/$platform/"
+              chmod +x "stage/$platform/jpegultrascancpp"
             fi
+            (cd "stage/$platform" && zip -qr "../../release/jpegultrascancpp-$platform.zip" .)
           done
           ls -l release
 
-      - name: Create release
+      # a draft: publishing it by hand is what starts the homebrew and winget workflows
+      - name: Create draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           prerelease=
           case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
           gh release create "$GITHUB_REF_NAME" $prerelease \
-            --title "jpegultrascancpp $GITHUB_REF_NAME" \
-            --generate-notes \
+            --draft \
+            --title "$GITHUB_REF_NAME" \
+            --notes "" \
             release/*

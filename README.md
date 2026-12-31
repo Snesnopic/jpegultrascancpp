@@ -5,11 +5,11 @@ Kaluszka: it finds the progressive scan script that makes a JPEG smallest, tryin
 to split the coefficients into bands and bits of successive approximation. The coefficients
 never change, so the image stays exactly the same.
 
-Meant to become a submodule of [chisel](https://github.com/Snesnopic/chisel).
+Also a submodule of [chisel](https://github.com/Snesnopic/chisel).
 
-## Status
+## How it works
 
-Work in progress. The search is a line-by-line port of the Perl script's, but instead of
+The search is a line-by-line port of the Perl script's, but instead of
 encoding thousands of candidate scripts it works out each scan's size the way libjpeg-turbo's
 Huffman encoder would, without encoding. The result is the Perl script's output byte for byte,
 every scan size included, on all the images tested so far.
@@ -30,8 +30,8 @@ fixed mozjpeg, for example in a fork, it is enough to raise `kMaxScans` in `src/
 
 Options: `JPEGULTRASCAN_BUILD_CLI`, `JPEGULTRASCAN_MOZJPEG` (`AUTO`, `ON`, `OFF`).
 
-Binaries for Linux, macOS, Windows and FreeBSD are built by the GitHub workflow; pushing a
-`v*` tag publishes them as a release.
+Binaries for Linux, macOS, Windows and FreeBSD are built by the GitHub workflow and attached
+to each release.
 
 ## Command line
 

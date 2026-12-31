@@ -31,6 +31,7 @@ void usage() {
                "  --log FILE         write what jpegultrascan.pl -v prints\n"
                "  --sizes            print the size of each scan of the output\n"
                "  -q                 quiet\n"
+               "  --version          print the version\n"
                "The output is the input again when re-encoding doesn't make it smaller.\n",
                stderr);
 }
@@ -124,6 +125,9 @@ int run(int argc, const char* const* argv) {
             quiet = true;
         } else if (arg == "-h" || arg == "--help") {
             usage();
+            return 0;
+        } else if (arg == "--version") {
+            std::puts("jpegultrascancpp " JPEGULTRASCAN_VERSION);
             return 0;
         } else if (!arg.empty() && arg[0] == '-' && arg != "-") {
             usage();

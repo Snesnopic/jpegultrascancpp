@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16...4.4)
-project(jpegultrascancpp VERSION 0.1.0 LANGUAGES C CXX)
+project(jpegultrascancpp VERSION 1.0.0 LANGUAGES C CXX)
 
 if(MSVC)
     # force static msvc runtime linkage (/mt for release, /mtd for debug)
@@ -50,6 +50,7 @@ if(JPEGULTRASCAN_BUILD_CLI)
     target_link_libraries(jpegultrascancpp PRIVATE jpegultrascan_core)
     target_include_directories(jpegultrascancpp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_definitions(jpegultrascancpp PRIVATE JPEGULTRASCAN_VERSION="${PROJECT_VERSION}")
+    install(TARGETS jpegultrascancpp DESTINATION bin)
 endif()
 
 # the tests aren't part of the repository; a checkout that has them builds them
