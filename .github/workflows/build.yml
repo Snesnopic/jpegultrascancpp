@@ -87,6 +87,10 @@ jobs:
         shell: bash
         run: ./${{ matrix.binary_path }} --help
 
+      - name: Check that running without arguments succeeds
+        shell: bash
+        run: ./${{ matrix.binary_path }} < /dev/null
+
       # libjpeg and, on Windows, the C++ runtime have to be linked in
       - name: Verify static linking (Linux)
         if: runner.os == 'Linux'

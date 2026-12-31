@@ -68,6 +68,10 @@ bool write_text(const char* path, const std::vector<std::string>& lines) {
 }
 
 int run(int argc, const char* const* argv) {
+    if (argc < 2) {
+        usage();
+        return 0;
+    }
     Options options;
     const char* scans_path = nullptr;
     const char* log_path = nullptr;
